@@ -257,13 +257,20 @@ class PositionManager:
         pos = self.positions[token_id]
         size_to_close = min(size, pos.size)
         
-        # Calculate P&L
+        # Calculate P&L (accounting for trading fees)
+        entry_fee = pos.avg_entry_price * size_to_close * settings.trading_fee_rate
+        exit_fee = price * size_to_close * settings.trading_fee_rate
+        total_fees = entry_fee + exit_fee
+        
         if pos.side == PositionSide.YES:
             # Bought YES, selling at current price
-            pnl = (price - pos.avg_entry_price) * size_to_close
+            gross_pnl = (price - pos.avg_entry_price) * size_to_close
         else:
             # Bought NO, which is like shorting YES
-            pnl = (pos.avg_entry_price - price) * size_to_close
+            gross_pnl = (pos.avg_entry_price - price) * size_to_close
+        
+        # Net P&L after fees
+        pnl = gross_pnl - total_fees
         
         pos.size -= size_to_close
         pos.realized_pnl += pnl
@@ -275,20 +282,27 @@ class PositionManager:
         if pos.size <= 0:
             del self.positions[token_id]
         
-        logger.info(f"Position reduced: -{size_to_close} @ {price}, P&L: ${pnl:.2f}")
+        logger.info(f"Position reduced: -{size_to_close} @ {price}, Gross: ${gross_pnl:.2f}, Fees: ${total_fees:.2f}, Net P&L: ${pnl:.2f}")
         return pnl
     
     def update_prices(self, price_updates: dict[str, float]):
-        """Update current prices and unrealized P&L for all positions"""
+        """Update current prices and unrealized P&L for all positions (accounting for fees)"""
         for token_id, price in price_updates.items():
             if token_id in self.positions:
                 pos = self.positions[token_id]
                 pos.current_price = price
                 
+                # Calculate gross unrealized P&L
                 if pos.side == PositionSide.YES:
-                    pos.unrealized_pnl = (price - pos.avg_entry_price) * pos.size
+                    gross_pnl = (price - pos.avg_entry_price) * pos.size
                 else:
-                    pos.unrealized_pnl = (pos.avg_entry_price - price) * pos.size
+                    gross_pnl = (pos.avg_entry_price - price) * pos.size
+                
+                # Estimate fees for closing (entry fee already paid)
+                exit_fee = price * pos.size * settings.trading_fee_rate
+                
+                # Net unrealized P&L
+                pos.unrealized_pnl = gross_pnl - exit_fee
     
     def get_total_exposure(self) -> float:
         """Get total dollar exposure across all positions"""
@@ -416,28 +430,38 @@ class TradingEngine:
         """
         Calculate position size using simplified approach
         Falls back from Kelly to fixed percentage if Kelly is too conservative
+        Now accounts for trading fees in edge calculation
         """
-        edge = abs(prediction.edge)
+        # Account for fees: effective edge = raw edge - fees (entry + exit)
+        fee_cost = settings.trading_fee_rate * 2  # Fee on entry and exit
+        raw_edge = abs(prediction.edge)
+        effective_edge = raw_edge - fee_cost
+        
+        # Skip if edge doesn't cover fees
+        if effective_edge < settings.min_edge_after_fees:
+            logger.debug(f"Skipped: edge {raw_edge:.2%} - fees {fee_cost:.2%} = {effective_edge:.2%} below min {settings.min_edge_after_fees:.2%}")
+            return 0.0
+        
         win_prob = prediction.predicted_probability if prediction.edge > 0 else 1 - prediction.predicted_probability
         
-        # Method 1: Kelly Criterion
+        # Method 1: Kelly Criterion (using effective edge)
         market_price = market.outcome_prices[0] if market.outcome_prices else 0.5
         
         if market_price <= 0 or market_price >= 1:
             market_price = 0.5
         
-        # Odds (payout if win, excluding stake)
-        odds = (1 / market_price) - 1 if prediction.edge > 0 else (1 / (1 - market_price)) - 1
+        # Odds (payout if win, excluding stake) - adjusted for fees
+        gross_odds = (1 / market_price) - 1 if prediction.edge > 0 else (1 / (1 - market_price)) - 1
+        net_odds = gross_odds * (1 - settings.trading_fee_rate)  # Reduce payout by fee
         
         kelly = 0.0
-        if odds > 0:
-            kelly = (odds * win_prob - (1 - win_prob)) / odds
+        if net_odds > 0:
+            kelly = (net_odds * win_prob - (1 - win_prob)) / net_odds
             kelly = max(0, kelly) * settings.kelly_fraction
             kelly = min(kelly, settings.max_kelly_bet)
         
-        # Method 2: Simple edge-based sizing (fallback)
-        # Bet more on higher edge opportunities
-        simple_pct = min(edge * 2, 0.05)  # Max 5% of bankroll, scales with edge
+        # Method 2: Simple edge-based sizing (fallback) - using effective edge
+        simple_pct = min(effective_edge * 2, 0.05)  # Max 5% of bankroll, scales with edge
         
         # Use the larger of Kelly or simple sizing
         bet_pct = max(kelly, simple_pct)
@@ -445,7 +469,7 @@ class TradingEngine:
         # Calculate dollar size
         size = self.bankroll * bet_pct * prediction.confidence
         
-        logger.debug(f"Sizing: bankroll=${self.bankroll:.0f}, kelly={kelly:.4f}, simple={simple_pct:.4f}, conf={prediction.confidence:.2f} → ${size:.2f}")
+        logger.debug(f"Sizing: bankroll=${self.bankroll:.0f}, raw_edge={raw_edge:.2%}, eff_edge={effective_edge:.2%}, kelly={kelly:.4f}, conf={prediction.confidence:.2f} → ${size:.2f}")
         
         # Apply position limits
         size = min(size, settings.max_position_size)
@@ -453,13 +477,11 @@ class TradingEngine:
         # Ensure minimum trade size
         if size < 1.0:  # Minimum $1 trade
             # If we have a real edge but size is too small, use minimum
-            if edge >= settings.min_edge_threshold and prediction.confidence >= 0.25:
+            if effective_edge >= settings.min_edge_after_fees and prediction.confidence >= 0.25:
                 size = 5.0  # Minimum $5 for valid opportunities
                 logger.debug(f"Using minimum size ${size} due to small Kelly")
             else:
                 return 0.0
-        
-        return round(size, 2)
         
         return round(size, 2)
     

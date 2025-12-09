@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     kelly_fraction: float = 0.25  # Use 25% Kelly for safety
     max_kelly_bet: float = 0.10  # Never bet more than 10% of bankroll
     
+    # Polymarket Fee Settings
+    trading_fee_rate: float = Field(0.02, env="TRADING_FEE_RATE")  # 2% fee per trade
+    min_edge_after_fees: float = Field(0.01, env="MIN_EDGE_AFTER_FEES")  # Minimum 1% edge after fees
+    
     # Market filters
     min_market_volume: float = 10000  # Minimum $10k volume
     min_market_liquidity: float = 5000  # Minimum $5k liquidity
