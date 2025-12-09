@@ -228,9 +228,14 @@ class MarketDiscovery:
                 continue
             
             # Estimate volume change (24h vs average)
-            days_active = max(1, (datetime.utcnow() - datetime.fromisoformat(
-                m.get("startDate", datetime.utcnow().isoformat()).replace("Z", "+00:00")
-            )).days) if m.get("startDate") else 30
+            days_active = 30  # Default
+            if m.get("startDate"):
+                try:
+                    start_date = datetime.fromisoformat(m["startDate"].replace("Z", "+00:00"))
+                    start_date = start_date.replace(tzinfo=None)  # Make naive for comparison
+                    days_active = max(1, (datetime.utcnow() - start_date).days)
+                except:
+                    pass
             
             avg_daily_volume = volume_total / days_active
             volume_change = (volume_24h / avg_daily_volume - 1) if avg_daily_volume > 0 else 0

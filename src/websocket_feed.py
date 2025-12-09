@@ -181,13 +181,19 @@ class WebSocketFeed:
     """
     Real-time WebSocket feed for Polymarket
     Provides live price updates, order book data, and trade notifications
+    
+    Note: Polymarket's public WebSocket may have limited availability.
+    This implementation falls back to polling if WebSocket fails.
     """
     
     def __init__(self):
+        # Polymarket CLOB WebSocket endpoints
         self.ws_url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+        self.ws_user_url = "wss://ws-subscriptions-clob.polymarket.com/ws/user"
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._running = False
+        self._use_polling = False  # Fallback to REST polling
         
         # Data stores
         self.price_tracker = PriceTracker()
@@ -239,10 +245,13 @@ class WebSocketFeed:
                 receive_timeout=60,
             )
             self._running = True
+            self._use_polling = False
             logger.info("✅ WebSocket connected")
         except Exception as e:
-            logger.error(f"Failed to connect to WebSocket: {e}")
-            raise
+            logger.warning(f"WebSocket connection failed: {e}")
+            logger.info("📡 Falling back to REST polling mode")
+            self._use_polling = True
+            self._running = True
     
     async def disconnect(self):
         """Close WebSocket connection"""
@@ -413,13 +422,20 @@ class WebSocketFeed:
     
     async def listen(self, duration: Optional[float] = None):
         """
-        Start listening for WebSocket messages
+        Start listening for WebSocket messages or poll REST API
         
         Args:
             duration: Optional duration in seconds. If None, runs indefinitely.
         """
+        if self._use_polling:
+            await self._poll_prices(duration)
+            return
+        
         if not self._ws or self._ws.closed:
             await self.connect()
+            if self._use_polling:
+                await self._poll_prices(duration)
+                return
         
         start_time = asyncio.get_event_loop().time()
         
@@ -452,8 +468,79 @@ class WebSocketFeed:
             logger.info("WebSocket listener cancelled")
         except Exception as e:
             logger.error(f"WebSocket error: {e}")
+            # Try polling fallback
+            logger.info("Switching to polling fallback...")
+            remaining = duration - (asyncio.get_event_loop().time() - start_time) if duration else None
+            if remaining and remaining > 0:
+                await self._poll_prices(remaining)
         finally:
             logger.info(f"Received {self.messages_received} messages")
+    
+    async def _poll_prices(self, duration: Optional[float] = None):
+        """Fallback: Poll REST API for price updates"""
+        from .config import settings
+        
+        logger.info("📡 Polling mode active - fetching prices every 2 seconds")
+        
+        start_time = asyncio.get_event_loop().time()
+        poll_interval = 2.0  # seconds
+        
+        while self._running:
+            if duration:
+                elapsed = asyncio.get_event_loop().time() - start_time
+                if elapsed >= duration:
+                    break
+            
+            # Fetch current prices for subscribed tokens
+            for token_id in list(self.subscribed_tokens):
+                try:
+                    async with self._session.get(
+                        f"{settings.clob_api_host}/book",
+                        params={"token_id": token_id}
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            
+                            # Extract best bid/ask
+                            bids = data.get("bids", [])
+                            asks = data.get("asks", [])
+                            
+                            best_bid = float(bids[0]["price"]) if bids else 0
+                            best_ask = float(asks[0]["price"]) if asks else 0
+                            mid_price = (best_bid + best_ask) / 2 if best_bid and best_ask else best_bid or best_ask
+                            
+                            if mid_price > 0:
+                                update = self.price_tracker.add_price(token_id, mid_price)
+                                if update:
+                                    update.bid = best_bid
+                                    update.ask = best_ask
+                                    update.spread = best_ask - best_bid if best_bid and best_ask else 0
+                                    
+                                    self.messages_received += 1
+                                    self.last_message_time = datetime.utcnow()
+                                    
+                                    for callback in self._price_callbacks:
+                                        try:
+                                            result = callback(update)
+                                            if asyncio.iscoroutine(result):
+                                                await result
+                                        except Exception as e:
+                                            logger.error(f"Price callback error: {e}")
+                                    
+                                    # Check alerts
+                                    alerts = self.price_tracker.pop_alerts()
+                                    for alert in alerts:
+                                        for cb in self._alert_callbacks:
+                                            try:
+                                                result = cb(alert)
+                                                if asyncio.iscoroutine(result):
+                                                    await result
+                                            except Exception as e:
+                                                logger.error(f"Alert callback error: {e}")
+                except Exception as e:
+                    logger.debug(f"Poll error for {token_id[:20]}: {e}")
+            
+            await asyncio.sleep(poll_interval)
     
     def get_current_price(self, token_id: str) -> Optional[float]:
         """Get most recent price for a token"""
