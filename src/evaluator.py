@@ -195,10 +195,17 @@ class EnsemblePredictor:
         mean_prob = np.mean(probs)
         mean_conf = np.mean(confs)
         
-        # Adjust confidence based on model agreement
+        # Adjust confidence based on model agreement (less aggressive penalty)
         prob_std = np.std(probs)
-        agreement_factor = max(0, 1 - prob_std * 5)  # Lower std = higher agreement
+        # Old: agreement_factor = max(0, 1 - prob_std * 5) - too aggressive, killed confidence
+        # New: softer penalty, keeps minimum of 0.3
+        agreement_factor = max(0.3, 1 - prob_std * 2)
         adjusted_conf = mean_conf * agreement_factor
+        
+        # Ensure minimum confidence floor based on edge strength
+        # Strong edges should still be tradeable even with model disagreement
+        edge_boost = min(0.2, abs(mean_prob - 0.5) * 0.5)  # Up to 0.2 boost for extreme predictions
+        adjusted_conf = max(adjusted_conf, 0.15 + edge_boost)  # Minimum 15-35% confidence
         
         # Calculate edge
         market_price = signal.market.outcome_prices[0] if signal.market.outcome_prices else 0.5

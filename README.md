@@ -173,6 +173,22 @@ Key settings in `.env`:
 | `MAX_DAILY_TRADES` | 50 | Daily trade limit |
 | `RISK_PER_TRADE` | 0.02 | Risk 2% of bankroll per trade |
 | `SCAN_INTERVAL_MINUTES` | 5 | How often to scan markets |
+| `LOG_LEVEL` | INFO | Logging level (set to DEBUG for troubleshooting) |
+
+## Recent Changes
+
+See [CHANGELOG.md](CHANGELOG.md) for a full list. Highlights:
+
+- Winners/losers/flat logic in position summary now uses a threshold to avoid floating-point noise and correctly classifies flat positions.
+- Top Losers display now only shows true negative P&L positions.
+- Scan interval now correctly loads from .env and respects SCAN_INTERVAL_MINUTES.
+- Confidence calculation for trading decisions is less aggressive, preventing the bot from getting stuck with no trades.
+- Persisted total_pnl and fixed nan/null handling in DB.
+- Division by zero in _paper_trade is now guarded.
+- Logging level can be set via .env (LOG_LEVEL).
+- Position summary now shows Flat positions.
+- Meta table for persistent total_pnl.
+- Confidence floor for trading decisions.
 
 ## Key Features
 

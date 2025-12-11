@@ -143,17 +143,31 @@ class PositionManager:
             )
         """)
         
+        # Meta table for persistent state like total_pnl
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value REAL
+            )
+        """)
+        
         conn.commit()
         conn.close()
         
         self._load_positions()
+        self._load_total_pnl()
     
     def _load_positions(self):
         """Load positions from database"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         
-        cursor.execute("SELECT * FROM positions WHERE size > 0")
+        # Use COALESCE to handle NULL values
+        cursor.execute("""
+            SELECT token_id, market_id, side, size, avg_entry_price, 
+                   COALESCE(realized_pnl, 0.0) as realized_pnl, opened_at, last_updated 
+            FROM positions WHERE size > 0
+        """)
         rows = cursor.fetchall()
         
         for row in rows:
@@ -162,15 +176,48 @@ class PositionManager:
                 market_id=market_id,
                 token_id=token_id,
                 side=PositionSide(side),
-                size=size,
-                avg_entry_price=avg_price,
-                realized_pnl=realized_pnl,
+                size=float(size) if size is not None else 0.0,
+                avg_entry_price=float(avg_price) if avg_price is not None else 0.0,
+                realized_pnl=float(realized_pnl) if realized_pnl is not None else 0.0,
                 opened_at=datetime.fromisoformat(opened_at),
                 last_updated=datetime.fromisoformat(last_updated),
             )
         
         conn.close()
         logger.info(f"Loaded {len(self.positions)} open positions")
+    
+    def _load_total_pnl(self):
+        """Load total_pnl from meta table"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT value FROM meta WHERE key = 'total_pnl'")
+        row = cursor.fetchone()
+        
+        if row and row[0] is not None:
+            self.total_pnl = float(row[0])
+            logger.info(f"Restored total_pnl: ${self.total_pnl:.2f}")
+        else:
+            # Fallback: calculate from trades if no meta record
+            cursor.execute("SELECT COALESCE(SUM(COALESCE(pnl, 0.0)), 0.0) FROM trades")
+            trade_sum = cursor.fetchone()[0]
+            self.total_pnl = float(trade_sum) if trade_sum is not None else 0.0
+            logger.info(f"Calculated total_pnl from trades: ${self.total_pnl:.2f}")
+            self._save_total_pnl()  # Persist for next time
+        
+        conn.close()
+    
+    def _save_total_pnl(self):
+        """Persist total_pnl to meta table"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        
+        cursor.execute("""
+            INSERT OR REPLACE INTO meta (key, value) VALUES ('total_pnl', ?)
+        """, (self.total_pnl,))
+        
+        conn.commit()
+        conn.close()
     
     def _save_position(self, position: Position):
         """Save position to database"""
@@ -278,6 +325,7 @@ class PositionManager:
         self.total_pnl += pnl
         
         self._save_position(pos)
+        self._save_total_pnl()  # Persist total_pnl after each realization
         
         if pos.size <= 0:
             del self.positions[token_id]
@@ -306,51 +354,82 @@ class PositionManager:
     
     def get_total_exposure(self) -> float:
         """Get total dollar exposure across all positions"""
-        return sum(p.size * p.current_price for p in self.positions.values())
+        import math
+        total = 0.0
+        for p in self.positions.values():
+            val = p.size * p.current_price
+            if val is not None and not math.isnan(val):
+                total += val
+        return total
     
     def get_position_summary(self) -> dict:
         """Get summary of all positions"""
+        import math
         positions = list(self.positions.values())
         
-        # Calculate winners/losers
-        winners = [p for p in positions if p.unrealized_pnl > 0]
-        losers = [p for p in positions if p.unrealized_pnl < 0]
+        def safe_value(v):
+            """Return 0.0 for None or nan values"""
+            if v is None or (isinstance(v, float) and math.isnan(v)):
+                return 0.0
+            return float(v)
+        
+        # Calculate winners/losers with safe comparisons (using epsilon)
+        winners = [p for p in positions if safe_value(p.unrealized_pnl) > 0.0001]
+        losers = [p for p in positions if safe_value(p.unrealized_pnl) < -0.0001]
+        
+        # Safe sum for unrealized P&L
+        unrealized = sum(safe_value(p.unrealized_pnl) for p in positions)
+        
+        # Safe realized P&L
+        realized = safe_value(self.total_pnl)
+        
+        # Safe best/worst
+        pnl_values = [safe_value(p.unrealized_pnl) for p in positions]
+        best = max(pnl_values, default=0.0)
+        worst = min(pnl_values, default=0.0)
         
         return {
             "n_positions": len(self.positions),
             "total_exposure": self.get_total_exposure(),
-            "unrealized_pnl": sum(p.unrealized_pnl for p in positions),
-            "realized_pnl": self.total_pnl,
+            "unrealized_pnl": unrealized,
+            "realized_pnl": realized,
             "daily_trades": self.daily_trades,
             "winning_positions": len(winners),
             "losing_positions": len(losers),
-            "best_position": max((p.unrealized_pnl for p in positions), default=0),
-            "worst_position": min((p.unrealized_pnl for p in positions), default=0),
+            "best_position": best,
+            "worst_position": worst,
         }
     
     def print_positions_summary(self):
         """Print a detailed positions summary"""
         from loguru import logger
+        import math
         
         if not self.positions:
             logger.info("📭 No open positions")
             return
         
+        def safe_val(v):
+            if v is None or (isinstance(v, float) and math.isnan(v)):
+                return 0.0
+            return float(v)
+        
         positions = sorted(
             self.positions.values(), 
-            key=lambda p: p.unrealized_pnl, 
+            key=lambda p: safe_val(p.unrealized_pnl), 
             reverse=True
         )
         
-        total_pnl = sum(p.unrealized_pnl for p in positions)
-        winners = len([p for p in positions if p.unrealized_pnl > 0])
-        losers = len([p for p in positions if p.unrealized_pnl < 0])
+        total_pnl = sum(safe_val(p.unrealized_pnl) for p in positions)
+        winners = len([p for p in positions if safe_val(p.unrealized_pnl) > 0.0001])
+        losers = len([p for p in positions if safe_val(p.unrealized_pnl) < -0.0001])
+        flat = len(positions) - winners - losers
         
         logger.info(f"""
 📊 POSITIONS SUMMARY
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   Total Positions: {len(positions)}
-  Winners: {winners} 🟢 | Losers: {losers} 🔴
+  Winners: {winners} 🟢 | Losers: {losers} 🔴 | Flat: {flat} ⚪
   Unrealized P&L: ${total_pnl:+.2f}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """)
@@ -359,16 +438,22 @@ class PositionManager:
         if winners > 0:
             logger.info("🏆 Top Winners:")
             for p in positions[:min(3, winners)]:
-                if p.unrealized_pnl > 0:
-                    pct = (p.unrealized_pnl / (p.size * p.avg_entry_price) * 100) if p.size > 0 else 0
-                    logger.info(f"   +${p.unrealized_pnl:.2f} ({pct:+.1f}%) - {p.market_id[:20]}...")
+                val = safe_val(p.unrealized_pnl)
+                if val > 0.0001:
+                    pct = (val / (p.size * p.avg_entry_price) * 100) if p.size > 0 else 0
+                    logger.info(f"   +${val:.2f} ({pct:+.1f}%) - {p.market_id[:20]}...")
         
         if losers > 0:
             logger.info("📉 Top Losers:")
-            for p in positions[-min(3, losers):]:
-                if p.unrealized_pnl < 0:
-                    pct = (p.unrealized_pnl / (p.size * p.avg_entry_price) * 100) if p.size > 0 else 0
-                    logger.info(f"   ${p.unrealized_pnl:.2f} ({pct:.1f}%) - {p.market_id[:20]}...")
+            # Get actual losers from the sorted list (last N items)
+            actual_losers = [p for p in positions if safe_val(p.unrealized_pnl) < -0.0001]
+            # Sort by P&L ascending (worst first)
+            actual_losers.sort(key=lambda p: safe_val(p.unrealized_pnl))
+            
+            for p in actual_losers[:3]:
+                val = safe_val(p.unrealized_pnl)
+                pct = (val / (p.size * p.avg_entry_price) * 100) if p.size > 0 else 0
+                logger.info(f"   ${val:.2f} ({pct:.1f}%) - {p.market_id[:20]}...")
     
     def can_trade(self) -> bool:
         """Check if we can make more trades today"""
@@ -500,14 +585,16 @@ class TradingEngine:
             logger.warning("Daily trade limit reached")
             return None
         
-        # Check minimum edge
-        if abs(prediction.edge) < settings.min_edge_threshold:
-            logger.debug(f"Skipped: edge {prediction.edge:.2%} below threshold {settings.min_edge_threshold:.2%}")
+        # Check minimum edge (lowered threshold for more activity)
+        min_edge = settings.min_edge_threshold
+        if abs(prediction.edge) < min_edge:
+            logger.debug(f"Skipped: edge {prediction.edge:.2%} below threshold {min_edge:.2%}")
             return None
         
-        # Check confidence
-        if prediction.confidence < 0.25:  # Lowered from 0.3
-            logger.debug(f"Skipped: confidence {prediction.confidence:.2%} too low")
+        # Check confidence (lowered to 20% to allow more trades with new confidence floor)
+        min_conf = 0.20
+        if prediction.confidence < min_conf:
+            logger.debug(f"Skipped: confidence {prediction.confidence:.2%} too low (need {min_conf:.0%})")
             return None
         
         # Determine side and token
@@ -581,6 +668,11 @@ class TradingEngine:
     async def _paper_trade(self, decision: TradeDecision) -> Order:
         """Execute paper trade (simulation)"""
         import uuid
+        
+        # Guard against zero/invalid price
+        if not decision.price or decision.price <= 0:
+            logger.warning(f"Invalid price {decision.price} for {decision.token_id}, skipping trade")
+            return None
         
         order = Order(
             id=str(uuid.uuid4()),
@@ -833,8 +925,16 @@ class TradingEngine:
                 
                 if market_data.closed:
                     logger.info(f"Market {position.market_id} is closed - closing position")
-                    # Get final price for closed market
-                    current_price = market_data.outcome_prices[0] if position.side == PositionSide.YES else (market_data.outcome_prices[1] if len(market_data.outcome_prices) > 1 else 0.5)
+                    # Get final price for closed market (with fallback)
+                    if position.side == PositionSide.YES:
+                        current_price = market_data.outcome_prices[0] if market_data.outcome_prices and market_data.outcome_prices[0] else 0.5
+                    else:
+                        current_price = market_data.outcome_prices[1] if len(market_data.outcome_prices) > 1 and market_data.outcome_prices[1] else 0.5
+                    
+                    if current_price <= 0:
+                        logger.warning(f"Invalid price {current_price} for closed market, using 0.5")
+                        current_price = 0.5
+                    
                     await self._close_position(position, current_price)
                     positions_closed += 1
                     continue
@@ -842,11 +942,16 @@ class TradingEngine:
                 # Create a minimal signal for this market
                 signal = MarketSignal(market=market_data, composite_score=0.0)
             
-            # Get current price
+            # Get current price with validation
             if position.side == PositionSide.YES:
-                current_price = signal.market.outcome_prices[0] if signal.market.outcome_prices else 0.5
+                current_price = signal.market.outcome_prices[0] if signal.market.outcome_prices and signal.market.outcome_prices[0] else 0.5
             else:
-                current_price = signal.market.outcome_prices[1] if len(signal.market.outcome_prices) > 1 else 0.5
+                current_price = signal.market.outcome_prices[1] if len(signal.market.outcome_prices) > 1 and signal.market.outcome_prices[1] else 0.5
+            
+            # Ensure price is valid
+            if not current_price or current_price <= 0:
+                logger.warning(f"Invalid price {current_price} for {position.market_id}, using 0.5")
+                current_price = 0.5
             
             # Update position with current price
             position.current_price = current_price
